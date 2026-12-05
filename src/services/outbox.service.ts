@@ -2,7 +2,10 @@ import { prisma } from "@/lib/db";
 import { logger } from "@/lib/logger";
 import { observability } from "@/lib/observability";
 import { enqueueSyncJob } from "@/services/google-sheets-sync.service";
+import { QueueAttemptRecordedError, QueueJobDeferredError } from "@/services/sync-queue-errors";
+import { ConfirmationDeliveryDeferredError, ConfirmationDeliveryReviewError } from "@/services/telegram/confirmation-delivery-errors";
 import { sendConfirmationNotifications } from "@/services/telegram/telegram-notification.service";
+import { REJECTION_EVENT_TYPE, processClaimedRejectionNotification } from "@/services/telegram/rejection-delivery.service";
 
 const MAX_OUTBOX_ATTEMPTS = 5;
 const outboxEvent = prisma.outboxEvent;
@@ -11,6 +14,7 @@ type ApplicationStatusChangedPayload = {
   applicationId: string;
   schoolId: string;
   newStatus: string;
+  syncJobId?: string;
 };
 
 type DelayedCertFollowupPayload = {
@@ -73,7 +77,12 @@ export async function enqueueApplicationStatusChangedEvent(payload: ApplicationS
     // In dev/prod rollout, the code might deploy before migrations. Avoid hard-failing.
     if (!isMissingOutboxTable(error)) throw error;
 
-    await enqueueSyncJob(payload.schoolId, payload.applicationId);
+    if (!payload.syncJobId) {
+      await enqueueSyncJob(
+        payload.schoolId,
+        payload.applicationId,
+      );
+    }
     if (payload.newStatus === "approved") {
       await sendConfirmationNotifications(payload.applicationId);
     }
@@ -84,7 +93,7 @@ async function claimPendingOutboxEvent() {
   const event = await outboxEvent.findFirst({
     where: {
       status: "pending",
-      eventType: "application.status_changed",
+      eventType: { in: ["application.status_changed", REJECTION_EVENT_TYPE] },
       OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }],
     },
     orderBy: { createdAt: "asc" },
@@ -93,7 +102,10 @@ async function claimPendingOutboxEvent() {
   if (!event) return null;
 
   const claimed = await outboxEvent.updateMany({
-    where: { id: event.id, status: "pending" },
+    where: {
+      id: event.id, status: "pending",
+      OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }],
+    },
     data: { status: "processing" },
   });
   if (claimed.count === 0) return null;
@@ -104,7 +116,16 @@ async function claimPendingOutboxEvent() {
 }
 
 async function processApplicationStatusChanged(eventId: string, payload: ApplicationStatusChangedPayload) {
-  await enqueueSyncJob(payload.schoolId, payload.applicationId);
+  // Legacy events still use the original fallback.
+  // New events already have their own durable sync job.
+  if (!payload.syncJobId) {
+    const syncJobId = await enqueueSyncJob(
+      payload.schoolId,
+      payload.applicationId,
+    );
+    // Persist the reference before notification retries, avoiding repeated enqueues.
+    await outboxEvent.update({ where: { id: eventId }, data: { payload: { ...payload, syncJobId } } });
+  }
 
   if (payload.newStatus === "approved") {
     await sendConfirmationNotifications(payload.applicationId);
@@ -149,6 +170,12 @@ export async function processOneOutboxEvent(): Promise<boolean> {
     return false;
   }
 
+  // Rejection events have their own single-shot completion protocol.
+  // A persistence error must not be handled by the generic retry path.
+  if (event.eventType === REJECTION_EVENT_TYPE) {
+    return processClaimedRejectionNotification(event);
+  }
+
   const attempt = event.attemptCount + 1;
   try {
     if (event.eventType === "application.status_changed") {
@@ -166,9 +193,23 @@ export async function processOneOutboxEvent(): Promise<boolean> {
     });
     return false;
   } catch (error) {
+    if (error instanceof ConfirmationDeliveryDeferredError) {
+      await outboxEvent.update({ where: { id: event.id }, data: {
+        status: "pending", nextAttemptAt: error.retryAt, lastError: error.message,
+      } });
+      throw new QueueJobDeferredError(error.message);
+    }
+    if (error instanceof ConfirmationDeliveryReviewError) {
+      await outboxEvent.update({ where: { id: event.id }, data: {
+        status: "failed", nextAttemptAt: null, lastError: error.message,
+      } });
+      logger.warn("Confirmation delivery requires review", { eventId: event.id });
+      observability.increment("outbox.failed.total");
+      throw new QueueAttemptRecordedError(error);
+    }
     const message = error instanceof Error ? error.message : String(error);
     logger.error("Failed to process outbox event", { eventId: event.id, message });
     await markOutboxFailure(event.id, attempt, message);
-    return false;
+    throw new QueueAttemptRecordedError(error);
   }
 }

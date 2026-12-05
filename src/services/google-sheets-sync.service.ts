@@ -13,9 +13,33 @@ import { observability } from "@/lib/observability";
 import { prisma } from "@/lib/db";
 import { resolvePublicAppBaseUrl } from "@/lib/app-url";
 import { routes } from "@/lib/routes";
+import { resolveLinkedCourseRow } from "@/services/sheet-row-identity";
+import { QueueAttemptRecordedError, QueueJobDeferredError } from "@/services/sync-queue-errors";
+import {
+  acquireSpreadsheetLock,
+  releaseSpreadsheetLock,
+  markSpreadsheetLockForReview,
+  type SpreadsheetLock,
+  type SpreadsheetLockReviewReason,
+} from "@/services/spreadsheet-sync-lock.service";
 
-const MAX_SYNC_ATTEMPTS = 5;
-const BASE_SYNC_RETRY_DELAY_MS = 30_000;
+class SpreadsheetWriteOutcomeUnknownError extends Error {
+  constructor() {
+    super("SHEETS_WRITE_OUTCOME_UNKNOWN");
+    this.name = "SpreadsheetWriteOutcomeUnknownError";
+  }
+}
+import { requestSyncJob } from "@/services/sync-job-enqueue.service";
+import { claimVersionedSyncJob, finishVersionedSyncJob, type ClaimedSyncJob, type SyncJobOutcome } from "@/services/sync-job-lifecycle.service";
+import {
+  reserveSheetsQuota,
+  pauseSheetsQuota,
+  SheetsQuotaDeferredError,
+  type SheetsQuotaKind,
+} from "@/services/sheets-quota.service";
+
+
+const BASE_SYNC_RETRY_DELAY_MS = 60_000;
 const MAX_SYNC_RETRY_DELAY_MS = 15 * 60_000;
 
 const STATUS_LABELS: Record<ApplicationStatus, string> = {
@@ -111,8 +135,20 @@ function getHeaderValue(headers: unknown, name: string): string | null {
 
 function parseRetryAfterMs(value: string | null): number | null {
   if (!value) return null;
-  const seconds = Number.parseInt(value, 10);
-  if (Number.isFinite(seconds)) return Math.max(seconds * 1000, 0);
+  const normalized = value.trim();
+
+  if (/^\d+$/.test(normalized)) {
+    const seconds = Number(normalized);
+
+    if (
+      Number.isSafeInteger(seconds) &&
+      seconds <= 1_000_000_000
+    ) {
+      return seconds * 1000;
+    }
+
+    return null;
+  }
   const timestamp = Date.parse(value);
   if (Number.isFinite(timestamp)) return Math.max(timestamp - Date.now(), 0);
   return null;
@@ -132,7 +168,7 @@ export function getGoogleSheetsRateLimitRetryDelayMs(error: unknown, attempt: nu
   const headers = (error as { response?: { headers?: unknown } })?.response?.headers;
   const retryAfterMs = parseRetryAfterMs(getHeaderValue(headers, "retry-after"));
   const exponentialDelayMs = Math.min(BASE_SYNC_RETRY_DELAY_MS * 2 ** Math.max(attempt - 1, 0), MAX_SYNC_RETRY_DELAY_MS);
-  return Math.min(Math.max(retryAfterMs ?? 0, exponentialDelayMs), MAX_SYNC_RETRY_DELAY_MS);
+  return Math.max(retryAfterMs ?? 0, exponentialDelayMs);
 }
 
 /**
@@ -326,7 +362,56 @@ export function findMatchingCourseRowNumbers(
   return strictMatches.length > 0 ? strictMatches : looseMatches;
 }
 
-function getSheetsClient() {
+const SHEETS_REQUEST_OPTIONS = {
+  retry: false,
+  timeout: 20_000,
+};
+
+/**
+ * Reserve quota before every Sheets API operation.
+ * Do not wait for quota inside a serverless invocation.
+ */
+export async function withSheetsQuota<T>(
+  kind: SheetsQuotaKind,
+  request: () => Promise<T>,
+): Promise<T> {
+  await reserveSheetsQuota(kind);
+
+  try {
+    return await request();
+  } catch (error) {
+    const responseStatus = (error as { response?: { status?: unknown } } | null)?.response?.status;
+    if (kind === "write" && responseStatus !== 429) {
+      // A transport failure does not prove that Google rejected the mutation.
+      throw new SpreadsheetWriteOutcomeUnknownError();
+    }
+    const delayMs =
+      getGoogleSheetsRateLimitRetryDelayMs(error, 1);
+
+    if (delayMs === null) {
+      throw error;
+    }
+
+    // Google explicitly reported quota exhaustion.
+    // Pause all schools, without consuming a job attempt.
+    let retryAt: Date;
+
+    try {
+      retryAt = await pauseSheetsQuota(delayMs);
+    } catch {
+      // Preserve the current job even if shared cooldown
+      // persistence fails. Other instances may not see
+      // this cooldown until database access is restored.
+      console.error("SHEETS_SHARED_COOLDOWN_PERSIST_FAILED");
+
+      retryAt = new Date(Date.now() + delayMs);
+    }
+
+    throw new SheetsQuotaDeferredError(retryAt);
+  }
+}
+
+export function getSheetsClient() {
   const b64 = env.GOOGLE_SERVICE_ACCOUNT_JSON_B64;
   const jsonFromEnv = env.GOOGLE_SERVICE_ACCOUNT_JSON;
 
@@ -402,6 +487,7 @@ async function ensureHeaderRow(
   sheets: ReturnType<typeof getSheetsClient>,
   spreadsheetId: string,
   worksheetTitle: string,
+  currentHeader: readonly unknown[],
 ): Promise<void> {
   const range = buildA1Range(worksheetTitle, "A1:S1");
 
@@ -427,61 +513,54 @@ async function ensureHeaderRow(
     "Формат сертифіката",
   ] as const;
 
-  // Delete extra columns beyond what we need (if present from old runs).
-  const meta = await sheets.spreadsheets.get({
-    spreadsheetId,
-    fields: "sheets.properties.title,sheets.properties.sheetId,sheets.properties.gridProperties.columnCount",
-  });
-  type WorksheetProperties = {
-    title?: string;
-    sheetId?: number | null;
-    gridProperties?: { columnCount?: number | null };
-  };
-
-  const sheetProps = ((meta.data.sheets ?? []) as Array<{ properties?: WorksheetProperties }>)
-    .map((sheet) => sheet.properties)
-    .find((properties): properties is WorksheetProperties => properties?.title === worksheetTitle);
-  const columnCount: number = Number(sheetProps?.gridProperties?.columnCount ?? 0);
-
-  if (sheetProps?.sheetId != null && columnCount > headers.length) {
-    await sheets.spreadsheets.batchUpdate({
-      spreadsheetId,
-      requestBody: {
-        requests: [
-          {
-            deleteDimension: {
-              range: {
-                sheetId: sheetProps.sheetId,
-                dimension: "COLUMNS",
-                startIndex: headers.length,
-                endIndex: columnCount,
-              },
-            },
-          },
-        ],
-      },
-    });
+  if (sameManagedValues(currentHeader, headers)) {
+    return;
   }
 
-  await sheets.spreadsheets.values.update({
+  // Never overwrite a non-empty unexpected header.
+  if (
+    currentHeader.slice(0, headers.length).some(
+      (value) => value != null && value !== "",
+    )
+  ) {
+    throw new Error("SHEET_ROW_REVIEW_REQUIRED: header_mismatch");
+  }
+
+  await withSheetsQuota("write", () => sheets.spreadsheets.values.update({
     spreadsheetId,
     range,
     valueInputOption: "RAW",
     requestBody: { values: [headers as unknown as string[]] },
-  });
+  }, SHEETS_REQUEST_OPTIONS));
 }
 
-async function clearWorksheetRow(
-  sheets: ReturnType<typeof getSheetsClient>,
-  spreadsheetId: string,
-  worksheetTitle: string,
-  rowNumber: number,
-): Promise<void> {
-  await sheets.spreadsheets.values.batchClear({
-    spreadsheetId,
-    requestBody: {
-      ranges: [buildA1Range(worksheetTitle, `A${rowNumber}:ZZ${rowNumber}`)],
-    },
+/**
+ * Skip a write only when every managed value is equal.
+ * Trailing empty cells may be omitted by Google Sheets.
+ * Do not normalize arbitrary numeric or formatted values.
+ */
+function sameManagedValues(
+  actual: readonly unknown[],
+  expected: readonly unknown[],
+): boolean {
+  return expected.every((value, index) => {
+    const actualValue = actual[index] ?? "";
+    const expectedValue = value ?? "";
+
+    if (actualValue === expectedValue) {
+      return true;
+    }
+
+    // Google Sheets may parse a Telegram ID as a number.
+    // Allow this equivalence only in column C.
+    return (
+      index === 2 &&
+      typeof actualValue === "number" &&
+      Number.isSafeInteger(actualValue) &&
+      typeof expectedValue === "string" &&
+      /^\d+$/.test(expectedValue) &&
+      String(actualValue) === expectedValue
+    );
   });
 }
 
@@ -492,12 +571,12 @@ async function writeWorksheetRow(
   rowNumber: number,
   rowValues: (string | number)[],
 ): Promise<void> {
-  await sheets.spreadsheets.values.update({
+  await withSheetsQuota("write", () => sheets.spreadsheets.values.update({
     spreadsheetId,
     range: buildA1Range(worksheetTitle, `A${rowNumber}:S${rowNumber}`),
     valueInputOption: "USER_ENTERED",
     requestBody: { values: [rowValues] },
-  });
+  }, SHEETS_REQUEST_OPTIONS));
 }
 
 async function overwriteWorksheetRow(
@@ -507,7 +586,6 @@ async function overwriteWorksheetRow(
   rowNumber: number,
   rowValues: (string | number)[],
 ): Promise<void> {
-  await clearWorksheetRow(sheets, spreadsheetId, worksheetTitle, rowNumber);
   await writeWorksheetRow(sheets, spreadsheetId, worksheetTitle, rowNumber, rowValues);
 }
 
@@ -523,6 +601,7 @@ async function overwriteWorksheetRow(
 export async function upsertApplicationRow(
   schoolId: string,
   applicationId: string,
+  beforeRemote?: (spreadsheetId: string) => Promise<void>,
 ): Promise<{ externalRowId: number }> {
   if (!env.GOOGLE_SERVICE_ACCOUNT_JSON && !env.GOOGLE_SERVICE_ACCOUNT_JSON_B64) {
     throw new Error("Google service account is not configured (GOOGLE_SERVICE_ACCOUNT_JSON or ..._B64)");
@@ -560,6 +639,7 @@ export async function upsertApplicationRow(
 
   const sheets = getSheetsClient();
   const spreadsheetId = school.googleSheetId;
+  if (beforeRemote) await beforeRemote(spreadsheetId);
   // Each school uses its own worksheet tab inside the spreadsheet.
   // Requested behavior: use ONLY the human `name` (no slug fallback).
   const worksheetTitle = school.name;
@@ -568,7 +648,7 @@ export async function upsertApplicationRow(
   }
 
   await ensureWorksheetExists(sheets, spreadsheetId, worksheetTitle);
-  await ensureHeaderRow(sheets, spreadsheetId, worksheetTitle);
+
 
   const publicBaseUrl = resolvePublicAppBaseUrl();
   const adminApplicationUrl = publicBaseUrl ? `${publicBaseUrl}${routes.admin.applicationDetail(applicationId)}` : null;
@@ -578,98 +658,237 @@ export async function upsertApplicationRow(
   const legacyRowId: number | null = appForSync.externalRowId;
   let lastRowId = 0;
 
+  // One worksheet snapshot for preflight validation of all courses.
+  const snapshot = await withSheetsQuota("read", () => sheets.spreadsheets.values.get({
+    spreadsheetId,
+    range: buildA1Range(worksheetTitle, "A1:ZZ"),
+    valueRenderOption: "FORMULA",
+    dateTimeRenderOption: "FORMATTED_STRING",
+  }, SHEETS_REQUEST_OPTIONS));
+
+  const snapshotValues = snapshot.data.values ?? [];
+  const currentHeader = snapshotValues[0] ?? [];
+  const rows = snapshotValues.slice(1);
+
+  const plans: Array<{
+    ac: ApplicationCourseForSync;
+    rowValues: (string | number)[];
+    targetRowId: number | null;
+  }> = [];
+
+  const claimedRows = new Set<number>();
+  const courseTitles = new Set<string>();
+
+  // Validate all courses before writing application data.
   for (let i = 0; i < application.courses.length; i++) {
     const ac = application.courses[i] as unknown as ApplicationCourseForSync;
-    const rowValues = applicationCourseToRowValues(appForSync, ac, adminApplicationUrl);
+    const rowValues = applicationCourseToRowValues(
+      appForSync,
+      ac,
+      adminApplicationUrl,
+    );
 
-    // Determine the target row for this course entry.
-    // Priority: ac.externalRowId → legacy Application.externalRowId (first course only) → append.
-    let targetRowId: number | null = ac.externalRowId ?? null;
-    if (targetRowId == null && i === 0 && legacyRowId != null) {
-      targetRowId = legacyRowId;
+    const title = ac.course.title.trim();
+
+    if (courseTitles.has(title)) {
+      throw new Error("SHEET_ROW_REVIEW_REQUIRED: duplicate_course_title");
     }
-    if (targetRowId == null) {
-      targetRowId = await findExistingRowNumberForCourse(
-        sheets,
-        spreadsheetId,
-        worksheetTitle,
-        appForSync,
+
+    courseTitles.add(title);
+
+    const savedRowId =
+      ac.externalRowId ?? (i === 0 ? legacyRowId : null);
+
+    const result = resolveLinkedCourseRow(
+      rows,
+      rowValues,
+      savedRowId,
+    );
+
+    if (result.kind === "matched") {
+      if (claimedRows.has(result.rowNumber)) {
+        throw new Error("SHEET_ROW_REVIEW_REQUIRED: shared_row");
+      }
+
+      claimedRows.add(result.rowNumber);
+
+      plans.push({
         ac,
-        adminApplicationUrl,
-      );
+        rowValues,
+        targetRowId: result.rowNumber,
+      });
+
+      continue;
     }
+
+    if (result.kind !== "missing") {
+      throw new Error(`SHEET_ROW_REVIEW_REQUIRED: ${result.kind}`);
+    }
+
+    // Never automatically append a replacement for a linked row.
+    if (savedRowId != null || legacyRowId != null) {
+      throw new Error("SHEET_ROW_REVIEW_REQUIRED: linked_row_missing");
+    }
+
+    plans.push({
+      ac,
+      rowValues,
+      targetRowId: null,
+    });
+  }
+
+  if (plans.length === 0) {
+    throw new Error("SHEET_ROW_REVIEW_REQUIRED: no_courses");
+  }
+
+  const missingPlans = plans.filter(
+    (plan) => plan.targetRowId === null,
+  );
+
+  if (missingPlans.length > 0) {
+    // Look for unmatched rows that refer to this application,
+    // including old or differently formatted admin URLs.
+    const unmatchedApplicationRow = rows.some((row, index) =>
+      !claimedRows.has(index + 2) &&
+      row.some((cell) =>
+        String(cell ?? "").includes(`/${applicationId}`),
+      ),
+    );
+
+    if (unmatchedApplicationRow) {
+      throw new Error("SHEET_ROW_REVIEW_REQUIRED: unmatched_application_row");
+    }
+
+    // Legacy rows may not have a usable admin formula.
+    const formattedSnapshot = await withSheetsQuota("read", () => sheets.spreadsheets.values.get({
+      spreadsheetId,
+      range: buildA1Range(worksheetTitle, "A2:ZZ"),
+      valueRenderOption: "FORMATTED_VALUE",
+    }, SHEETS_REQUEST_OPTIONS));
+
+    const formattedRows = formattedSnapshot.data.values ?? [];
+
+    for (const plan of missingPlans) {
+      const possibleMatches = findMatchingCourseRowNumbers(
+        formattedRows,
+        appForSync,
+        plan.ac,
+        null,
+      );
+
+      if (possibleMatches.length > 0) {
+        throw new Error("SHEET_ROW_REVIEW_REQUIRED: possible_legacy_row");
+      }
+    }
+  }
+
+  // Header update only after the complete preflight has passed.
+  await ensureHeaderRow(sheets, spreadsheetId, worksheetTitle, currentHeader);
+
+  for (const plan of plans) {
+    const { ac, rowValues, targetRowId } = plan;
 
     if (targetRowId != null) {
-      // Update the existing row and clear stale cells first. This repairs previously shifted rows.
-      await overwriteWorksheetRow(sheets, spreadsheetId, worksheetTitle, targetRowId, rowValues);
-      await overwriteDuplicateCourseRows(
-        sheets,
+      const snapshotValues =
+        rows[targetRowId - 2] ?? [];
+
+      const snapshotRowIsCurrent =
+        legacyRowId == null &&
+        ac.externalRowId === targetRowId &&
+        sameManagedValues(snapshotValues, rowValues);
+
+      // Preflight already confirmed unique row ownership.
+      // If neither Sheets nor the DB reference needs changing,
+      // there is no additional write to protect.
+      if (snapshotRowIsCurrent) {
+        lastRowId = targetRowId;
+        continue;
+      }
+
+      // Re-check ownership immediately before updating this row.
+      const current = await withSheetsQuota("read", () => sheets.spreadsheets.values.get({
         spreadsheetId,
-        worksheetTitle,
-        appForSync,
-        ac,
-        adminApplicationUrl,
-        targetRowId,
+        range: buildA1Range(
+          worksheetTitle,
+          `A${targetRowId}:ZZ${targetRowId}`,
+        ),
+        valueRenderOption: "FORMULA",
+        dateTimeRenderOption: "FORMATTED_STRING",
+      }, SHEETS_REQUEST_OPTIONS));
+
+      const currentIdentity = resolveLinkedCourseRow(
+        current.data.values ?? [],
         rowValues,
+        null,
       );
+
+      if (
+        currentIdentity.kind !== "matched" ||
+        currentIdentity.rowNumber !== 2
+      ) {
+        throw new Error("SHEET_ROW_REVIEW_REQUIRED: row_changed_before_write");
+      }
+
+      const currentValues = current.data.values?.[0] ?? [];
+
+      // Ownership has already been verified.
+      // Avoid rewriting rows that are already up to date.
+      if (!sameManagedValues(currentValues, rowValues)) {
+        await overwriteWorksheetRow(
+          sheets,
+          spreadsheetId,
+          worksheetTitle,
+          targetRowId,
+          rowValues,
+        );
+      }
+
       if (ac.externalRowId !== targetRowId) {
         await prisma.applicationCourse.update({
           where: { id: ac.id },
           data: { externalRowId: targetRowId },
         });
       }
+
       lastRowId = targetRowId;
-    } else {
-      // Append a new row.
-      const appendRes = await sheets.spreadsheets.values.append({
-        spreadsheetId,
-        range: dataRange,
-        valueInputOption: "USER_ENTERED",
-        insertDataOption: "INSERT_ROWS",
-        requestBody: { values: [rowValues] },
-      });
-
-      const updatedRange = appendRes.data.updates?.updatedRange;
-      if (!updatedRange) {
-        throw new Error("Failed to get appended row range");
-      }
-
-      const parsedRange = parseUpdatedRange(updatedRange);
-      if (!parsedRange) {
-        throw new Error("Could not determine row number from append response");
-      }
-      const rowNumber = parsedRange.rowNumber;
-
-      if (parsedRange.startColumn !== "A" || parsedRange.endColumn !== "S") {
-        await overwriteWorksheetRow(sheets, spreadsheetId, worksheetTitle, rowNumber, rowValues);
-      }
-
-      try {
-        await prisma.applicationCourse.update({
-          where: { id: ac.id },
-          data: { externalRowId: rowNumber },
-        });
-        lastRowId = rowNumber;
-      } catch (err) {
-        // Race condition: another concurrent sync wrote the same row index.
-        // Resolve by scanning nearby rows for a matching entry.
-        const resolvedRowNumber = await findRowNumberForApplication(
-          sheets,
-          spreadsheetId,
-          worksheetTitle,
-          appForSync,
-          rowNumber,
-        );
-        if (!resolvedRowNumber) {
-          throw err;
-        }
-        await prisma.applicationCourse.update({
-          where: { id: ac.id },
-          data: { externalRowId: resolvedRowNumber },
-        });
-        lastRowId = resolvedRowNumber;
-      }
+      continue;
     }
+
+    // Only unlinked courses without detected legacy matches
+    // may enter the append path.
+    const appendRes = await withSheetsQuota("write", () => sheets.spreadsheets.values.append({
+      spreadsheetId,
+      range: dataRange,
+      valueInputOption: "USER_ENTERED",
+      insertDataOption: "INSERT_ROWS",
+      requestBody: { values: [rowValues] },
+    }, SHEETS_REQUEST_OPTIONS));
+
+    const updatedRange = appendRes.data.updates?.updatedRange;
+    const parsedRange = updatedRange
+      ? parseUpdatedRange(updatedRange)
+      : null;
+
+    const exactRange = updatedRange?.match(/!A(\d+):S(\d+)$/);
+
+    if (
+      !parsedRange ||
+      !exactRange ||
+      exactRange[1] !== exactRange[2] ||
+      parsedRange.rowNumber < 2 ||
+      parsedRange.startColumn !== "A" ||
+      parsedRange.endColumn !== "S"
+    ) {
+      // Do not overwrite or clear a shifted append automatically.
+      throw new Error("SHEET_ROW_REVIEW_REQUIRED: unexpected_append_range");
+    }
+
+    await prisma.applicationCourse.update({
+      where: { id: ac.id },
+      data: { externalRowId: parsedRange.rowNumber },
+    });
+
+    lastRowId = parsedRange.rowNumber;
   }
 
   // After migrating all courses, clear the legacy Application.externalRowId.
@@ -686,176 +905,128 @@ export async function upsertApplicationRow(
 /**
  * Enqueue a sync job for an application. Idempotent: skips if pending job exists.
  */
-export async function enqueueSyncJob(schoolId: string, applicationId: string): Promise<void> {
-  const existing = await prisma.syncJob.findFirst({
-    where: { applicationId, status: "pending" },
-  });
-  if (existing) return;
-
-  await prisma.syncJob.create({
-    data: {
-      schoolId,
-      applicationId,
-      status: "pending",
-    },
-  });
+export async function enqueueSyncJob(schoolId: string, applicationId: string): Promise<string> {
+  return requestSyncJob(schoolId, applicationId);
 }
 
-async function claimSyncJobById(jobId: string) {
-  const updated = await prisma.syncJob.updateMany({
-    where: { id: jobId, status: "pending" },
-    data: {
-      status: "processing",
-      processingStartedAt: new Date(),
-    },
-  });
-  if (updated.count === 0) {
-    return null;
-  }
-
-  return prisma.syncJob.findUnique({
-    where: { id: jobId },
-  });
+export async function enqueueAndProcessSyncJob(schoolId: string, applicationId: string): Promise<boolean> {
+  const jobId = await enqueueSyncJob(schoolId, applicationId);
+  return processSyncJobById(jobId);
 }
 
-async function claimNextPendingSyncJob() {
-  const job = await prisma.syncJob.findFirst({
-    where: {
-      status: "pending",
-      OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }],
-    },
-    orderBy: { createdAt: "asc" },
-    select: { id: true },
-  });
-  if (!job) {
-    return null;
-  }
-
-  const claimed = await prisma.syncJob.updateMany({
-    where: { id: job.id, status: "pending" },
-    data: {
-      status: "processing",
-      processingStartedAt: new Date(),
-    },
-  });
-  if (claimed.count === 0) {
-    return null;
-  }
-
-  return prisma.syncJob.findUnique({
-    where: { id: job.id },
-  });
-}
-
-async function claimNextPendingSyncJobForSchool(schoolId: string) {
-  const job = await prisma.syncJob.findFirst({
-    where: {
-      status: "pending",
-      schoolId,
-      OR: [{ nextAttemptAt: null }, { nextAttemptAt: { lte: new Date() } }],
-    },
-    orderBy: { createdAt: "asc" },
-    select: { id: true },
-  });
-  if (!job) {
-    return null;
-  }
-
-  const claimed = await prisma.syncJob.updateMany({
-    where: { id: job.id, status: "pending" },
-    data: {
-      status: "processing",
-      processingStartedAt: new Date(),
-    },
-  });
-  if (claimed.count === 0) {
-    return null;
-  }
-
-  return prisma.syncJob.findUnique({
-    where: { id: job.id },
-  });
-}
-
-async function processClaimedSyncJob(job: { id: string; schoolId: string; applicationId: string; attemptCount: number }) {
-  const attempt = job.attemptCount + 1;
+async function preserveSpreadsheetForReview(
+  lock: SpreadsheetLock,
+  reason: SpreadsheetLockReviewReason,
+): Promise<void> {
   try {
-    await upsertApplicationRow(job.schoolId, job.applicationId);
-    await prisma.syncJob.update({
-      where: { id: job.id },
-      data: {
-        status: "completed",
-        attemptCount: attempt,
-        completedAt: new Date(),
-        lastError: null,
-        nextAttemptAt: null,
-      },
-    });
-    observability.increment("sync.processed.total");
-    return true;
-  } catch (err) {
-    const message = getErrorMessage(err);
-    const retryDelayMs = getGoogleSheetsRateLimitRetryDelayMs(err, attempt);
-    if (attempt >= MAX_SYNC_ATTEMPTS) {
-      await prisma.syncError.create({
-        data: {
-          syncJobId: job.id,
-          message,
-          payload: { applicationId: job.applicationId, attempt },
-        },
-      });
-      await prisma.syncJob.update({
-        where: { id: job.id },
-        data: {
-          status: "failed",
-          attemptCount: attempt,
-          completedAt: new Date(),
-          lastError: message,
-          nextAttemptAt: null,
-        },
-      });
-      observability.increment("sync.failed.total");
-    } else {
-      await prisma.syncJob.update({
-        where: { id: job.id },
-        data: {
-          status: "pending",
-          attemptCount: attempt,
-          lastError: message,
-          nextAttemptAt: retryDelayMs == null ? null : new Date(Date.now() + retryDelayMs),
-          processingStartedAt: null,
-        },
-      });
+    if (!await markSpreadsheetLockForReview(lock, reason)) {
+      console.error("CERTIFICATION_SPREADSHEET_REVIEW_NOT_RECORDED", reason);
     }
-    throw err;
+  } catch {
+    // Never unlock as a fallback. An existing held row remains a barrier.
+    console.error("CERTIFICATION_SPREADSHEET_REVIEW_PERSIST_FAILED", reason);
   }
 }
 
-/**
- * Process a specific sync job by ID. Returns true if processed successfully.
- */
+async function processClaimedSyncJob(job: ClaimedSyncJob): Promise<boolean> {
+  let outcome: SyncJobOutcome;
+  let syncError: unknown;
+  const state: { lock?: SpreadsheetLock; acquisitionFailed: boolean } = { acquisitionFailed: false };
+
+  try {
+    await upsertApplicationRow(job.schoolId, job.applicationId, async (spreadsheetId) => {
+      state.acquisitionFailed = true;
+      const acquired = await acquireSpreadsheetLock(job, spreadsheetId);
+      if (acquired.status === "busy") {
+        state.acquisitionFailed = false;
+        throw new QueueJobDeferredError();
+      }
+      if (acquired.status !== "acquired") {
+        throw new Error("SPREADSHEET_LOCK_NOT_ELIGIBLE");
+      }
+      state.lock = acquired.lock;
+      state.acquisitionFailed = false;
+    });
+    outcome = { kind: "success" };
+  } catch (error) {
+    // The acquisition response may itself have been lost after INSERT.
+    // Leave the claim for explicit recovery; never guess at lock ownership.
+    if (state.acquisitionFailed) throw error;
+
+    if (error instanceof SpreadsheetWriteOutcomeUnknownError) {
+      if (state.lock) await preserveSpreadsheetForReview(state.lock, "write_outcome_unknown");
+      // Keep the job processing and the spreadsheet locked.
+      // Recovery must inspect the remote state before replaying.
+      throw error;
+    }
+    if (state.lock && getErrorMessage(error).includes("unexpected_append_range")) {
+      await preserveSpreadsheetForReview(state.lock, "manual_review");
+      throw error;
+    }
+    syncError = error;
+    if (error instanceof QueueJobDeferredError) {
+      outcome = { kind: "deferred", reason: "spreadsheet_busy", retryAt: new Date(Date.now() + 30_000) };
+    } else if (error instanceof SheetsQuotaDeferredError) {
+      outcome = { kind: "deferred", retryAt: error.retryAt };
+    } else {
+      const attempt = job.attemptCount + 1;
+      const retryDelayMs = getGoogleSheetsRateLimitRetryDelayMs(error, attempt) ??
+        Math.min(BASE_SYNC_RETRY_DELAY_MS * 2 ** Math.max(attempt - 1, 0), MAX_SYNC_RETRY_DELAY_MS);
+      outcome = { kind: "failure", message: getErrorMessage(error), retryAt: new Date(Date.now() + retryDelayMs) };
+    }
+  }
+
+  const lock = state.lock;
+  const result = await (async () => {
+    try {
+      return await finishVersionedSyncJob(job, outcome);
+    } catch (error) {
+      if (lock) await preserveSpreadsheetForReview(lock, "completion_persistence_failed");
+      throw error;
+    }
+  })();
+  if (!result) {
+    if (lock) await preserveSpreadsheetForReview(lock, "ownership_lost");
+    throw new Error("SYNC_JOB_OWNERSHIP_LOST");
+  }
+
+  if (lock) {
+    try {
+      if (!await releaseSpreadsheetLock(lock)) throw new Error("SPREADSHEET_LOCK_RELEASE_FAILED");
+    } catch {
+      // A release may have committed despite loss of its response.
+      // Token-scoped quarantine cannot affect a different owner's lock.
+      await preserveSpreadsheetForReview(lock, "manual_review");
+      throw new Error("SPREADSHEET_LOCK_RELEASE_FAILED");
+    }
+  }
+
+  if (outcome.kind === "deferred") {
+    if (outcome.reason === "spreadsheet_busy") throw syncError;
+    observability.increment("sync.quota.deferred.total");
+    throw syncError;
+  }
+  if (outcome.kind === "failure") {
+    if (result.status === "failed") observability.increment("sync.failed.total");
+    throw new QueueAttemptRecordedError(syncError);
+  }
+  if (result.status === "completed") observability.increment("sync.processed.total");
+  return true;
+}
+
 export async function processSyncJobById(jobId: string): Promise<boolean> {
-  const job = await claimSyncJobById(jobId);
-  if (!job) return false;
-  return processClaimedSyncJob(job);
+  const job = await claimVersionedSyncJob({ jobId });
+  return job ? processClaimedSyncJob(job) : false;
 }
 
-/**
- * Process one pending sync job. Returns true if a job was processed.
- */
 export async function processOneSyncJob(): Promise<boolean> {
-  const job = await claimNextPendingSyncJob();
-  if (!job) return false;
-  return processClaimedSyncJob(job);
+  const job = await claimVersionedSyncJob();
+  return job ? processClaimedSyncJob(job) : false;
 }
 
-/**
- * Process one pending sync job for a specific school (used by the admin "Re-sync" button).
- */
 export async function processOneSyncJobForSchool(schoolId: string): Promise<boolean> {
-  const job = await claimNextPendingSyncJobForSchool(schoolId);
-  if (!job) return false;
-  return processClaimedSyncJob(job);
+  const job = await claimVersionedSyncJob({ schoolId });
+  return job ? processClaimedSyncJob(job) : false;
 }
 
 function quoteSheetTitleForA1(sheetTitle: string): string {
@@ -873,10 +1044,10 @@ async function ensureWorksheetExists(
   spreadsheetId: string,
   worksheetTitle: string,
 ): Promise<void> {
-  const res = await sheets.spreadsheets.get({
+  const res = await withSheetsQuota("read", () => sheets.spreadsheets.get({
     spreadsheetId,
     fields: "sheets.properties.title",
-  });
+  }, SHEETS_REQUEST_OPTIONS));
 
   const sheetList = (res.data.sheets ?? []) as Array<{
     properties?: { title?: string };
@@ -890,7 +1061,7 @@ async function ensureWorksheetExists(
 
   if (existingTitles.has(worksheetTitle)) return;
 
-  await sheets.spreadsheets.batchUpdate({
+  await withSheetsQuota("write", () => sheets.spreadsheets.batchUpdate({
     spreadsheetId,
     requestBody: {
       requests: [
@@ -901,99 +1072,9 @@ async function ensureWorksheetExists(
         },
       ],
     },
-  });
-}
-
-async function findRowNumberForApplication(
-  sheets: ReturnType<typeof getSheetsClient>,
-  spreadsheetId: string,
-  worksheetTitle: string,
-  application: ApplicationForSync & { createdAt: Date; telegramUserId: string },
-  nearRowNumber: number,
-): Promise<number | null> {
-  // Mapping used by `applicationToRowValues`:
-  // B = Date, C = TG ID
-  const expectedDate = formatSheetDate(application.createdAt);
-  const expectedTgId = application.telegramUserId;
-
-  const windowSize = 15;
-  const startRow = Math.max(1, nearRowNumber - windowSize);
-  const endRow = nearRowNumber + windowSize;
-
-  const range = buildA1Range(worksheetTitle, `B${startRow}:C${endRow}`);
-  const res = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range,
-  });
-
-  const values = res.data.values ?? [];
-  for (let i = 0; i < values.length; i++) {
-    const row = startRow + i;
-    const b = values[i]?.[0];
-    const c = values[i]?.[1];
-    if (b === expectedDate && c === expectedTgId) {
-      return row;
-    }
-  }
-
-  return null;
+  }, SHEETS_REQUEST_OPTIONS));
 }
 
 function normalizeSheetCell(value: unknown): string {
   return String(value ?? "").trim();
-}
-
-async function findExistingRowNumberForCourse(
-  sheets: ReturnType<typeof getSheetsClient>,
-  spreadsheetId: string,
-  worksheetTitle: string,
-  application: ApplicationForSync & { createdAt: Date; telegramUserId: string },
-  course: ApplicationCourseForSync,
-  adminApplicationUrl: string | null,
-): Promise<number | null> {
-  const range = buildA1Range(worksheetTitle, "A2:ZZ");
-  const res = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range,
-  });
-
-  const values = res.data.values ?? [];
-  return findMatchingCourseRowNumbers(values, application, course, adminApplicationUrl)[0] ?? null;
-}
-
-async function overwriteDuplicateCourseRows(
-  sheets: ReturnType<typeof getSheetsClient>,
-  spreadsheetId: string,
-  worksheetTitle: string,
-  application: ApplicationForSync & { createdAt: Date; telegramUserId: string },
-  course: ApplicationCourseForSync,
-  adminApplicationUrl: string | null,
-  targetRowId: number,
-  rowValues: (string | number)[],
-): Promise<void> {
-  if (!adminApplicationUrl) return;
-
-  const range = buildA1Range(worksheetTitle, "A2:ZZ");
-  const res = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range,
-  });
-
-  const expectedAdminLink = toAdminApplicationHyperlink(adminApplicationUrl);
-  if (!expectedAdminLink) return;
-
-  const formulaRes = await sheets.spreadsheets.values.get({
-    spreadsheetId,
-    range: buildA1Range(worksheetTitle, "Q2:Q"),
-    valueRenderOption: "FORMULA",
-  });
-  const formulaRows = formulaRes.data.values ?? [];
-
-  const rowNumbers = findMatchingCourseRowNumbers(res.data.values ?? [], application, course, null)
-    .filter((rowNumber) => normalizeSheetCell(formulaRows[rowNumber - 2]?.[0]) === expectedAdminLink);
-
-  for (const rowNumber of rowNumbers) {
-    if (rowNumber === targetRowId) continue;
-    await overwriteWorksheetRow(sheets, spreadsheetId, worksheetTitle, rowNumber, rowValues);
-  }
 }

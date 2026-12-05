@@ -17,9 +17,11 @@ import {
   type SendMessageInput,
 } from "@/services/telegram/telegram-client";
 import type { TelegramInlineKeyboardButton } from "@/services/telegram/telegram-client";
-import { enqueueSyncJob, upsertApplicationRow } from "@/services/google-sheets-sync.service";
+import { enqueueAndProcessSyncJob } from "@/services/google-sheets-sync.service";
 import type { NovaPoshtaCity, NovaPoshtaWarehouse } from "@/services/nova-poshta.service";
-import { searchCities, getWarehouses } from "@/services/nova-poshta.service";
+import { searchCitiesForSchool, getWarehousesForSchool, logNovaPoshtaFailure } from "@/services/nova-poshta-system-log.service";
+import { NovaPoshtaRequestError } from "@/services/nova-poshta-transport.service";
+import { isNovaPoshtaDisplayName, verifiedCityName, verifiedWarehouseDescription, resetNovaPoshtaCitySelection, resetNovaPoshtaWarehouseSelection } from "@/services/nova-poshta-dialog-guard";
 import { revealSchoolCredentials } from "@/services/schools.service";
 
 type SchoolContext = {
@@ -627,21 +629,18 @@ async function finalizeApplication(
   });
 
   try {
-    await enqueueSyncJob(school.id, created.id);
-    // Best-effort immediate write to keep Google Sheets in near real-time.
-    // If it fails (missing credentials / Sheets error), we still keep the queued job.
-    try {
-      await upsertApplicationRow(school.id, created.id);
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      logger.error("Realtime Google Sheets upsert failed", {
-        schoolId: school.id,
-        applicationId: created.id,
-        message,
-      });
-    }
-  } catch {
-    // Sync may fail if GOOGLE_SERVICE_ACCOUNT_JSON is not configured
+    // Use the same durable job for immediate synchronization.
+    await enqueueAndProcessSyncJob(school.id, created.id);
+  } catch (error) {
+    const message = error instanceof Error
+      ? error.message
+      : String(error);
+
+    logger.error("Realtime Google Sheets upsert failed", {
+      schoolId: school.id,
+      applicationId: created.id,
+      message,
+    });
   }
 
   return created;
@@ -1978,565 +1977,193 @@ export async function processTelegramDialog(input: DialogProcessInput) {
         return;
       }
 
-      // --- UA: введення / уточнення міста текстом (не callback) → пошук у НП ---
-      // Тільки message: інакше np_city_next тощо потрапляли б сюди як «текст» callback_data.
-      if (
-        (subStep === "ua_city_input" ||
-          subStep === "ua_city_select" ||
-          subStep === "ua_branch_select") &&
-        incoming.updateType === "message"
-      ) {
-        const cityQuery = (replyValue ?? "").trim();
-        if (!cityQuery) {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Введіть назву міста.",
-          });
+      // Nova Poshta selection: never advance with unverified delivery data.
+      const npSessionId = session.id;
+      const npSchoolId = school.id;
+      const npBotToken = school.telegramBotToken;
+      const readNpKey = async (): Promise<string> => {
+        try {
+          const creds = await revealSchoolCredentials(npSchoolId);
+          const key = (creds.novaPoshtaApiKey ?? "").trim();
+          if (!key) await logNovaPoshtaFailure(npSchoolId, new NovaPoshtaRequestError("KEY_MISSING"));
+          return key;
+        } catch (error) {
+          await logNovaPoshtaFailure(npSchoolId, error);
+          return "";
+        }
+      };
+      const retryCity = async (text: string): Promise<void> => {
+        await prisma.userSession.update({
+          where: { id: npSessionId },
+          data: { state: resetNovaPoshtaCitySelection(state) as Prisma.InputJsonValue },
+        });
+        await telegramClient.sendMessage({ botToken: npBotToken, chatId: incoming.chatId, text });
+      };
+      const retryWarehouse = async (text: string): Promise<void> => {
+        if (!state.q7CityRef || !state.q7CityQuery || !isNovaPoshtaDisplayName(state.deliveryCity, state.q7CityRef)) {
+          await retryCity("Спочатку оберіть місто. Введіть назву міста для пошуку Нової пошти.");
           return;
         }
-        let npKey: string;
-        try {
-          const creds = await revealSchoolCredentials(school.id);
-          npKey = creds.novaPoshtaApiKey ?? "";
-        } catch {
-          npKey = "";
-        }
-        if (!npKey) {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Пошук недоступний. Введіть місто та відділення вручну (наприклад: «Київ, відділення 1»):",
-          });
-          await prisma.userSession.update({
-            where: { id: session.id },
-            data: {
-              state: {
-                ...state,
-                q7SubStep: "ua_branch_select",
-                deliveryCity: cityQuery,
-                deliveryBranch: "(вручну)",
-              } as Prisma.InputJsonValue,
-            },
-          });
-          return;
-        }
-        try {
-          const cities = await searchCities(npKey, cityQuery);
-          if (cities.length === 0) {
-            await telegramClient.sendMessage({
-              botToken: school.telegramBotToken,
-              chatId: incoming.chatId,
-              text: "Міста не знайдено. Спробуйте інший запит.",
-            });
-            return;
-          }
-          const totalCityPages = Math.max(1, Math.ceil(cities.length / NP_CITY_PAGE_SIZE));
-          const cityButtons = buildCityChoiceKeyboard(cities, 0);
-          const clearingNpPick =
-            subStep === "ua_city_select" || subStep === "ua_branch_select";
-          await prisma.userSession.update({
-            where: { id: session.id },
-            data: {
-              state: {
-                ...state,
-                q7SubStep: "ua_city_select",
-                q7CityQuery: cityQuery,
-                q7CityPage: 0,
-                ...(clearingNpPick
-                  ? {
-                      q7CityRef: undefined,
-                      q7WarehousePage: undefined,
-                      deliveryCity: undefined,
-                      deliveryBranch: undefined,
-                    }
-                  : {}),
-              } as Prisma.InputJsonValue,
-            },
-          });
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: `Оберіть місто (стор. 1/${totalCityPages}):`,
-            replyMarkup: { inline_keyboard: cityButtons },
-          });
-        } catch (err) {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Помилка пошуку. Спробуйте пізніше або введіть місто та відділення вручну.",
-          });
-        }
+        await prisma.userSession.update({
+          where: { id: npSessionId },
+          data: { state: resetNovaPoshtaWarehouseSelection(state) as Prisma.InputJsonValue },
+        });
+        await telegramClient.sendMessage({ botToken: npBotToken, chatId: incoming.chatId, text,
+          replyMarkup: { inline_keyboard: [[{ text: "🔙 Обрати інше місто", callback_data: "np_city_repick" }]] },
+        });
+      };
+      const cityUnavailable = "Сервіс Нової пошти тимчасово недоступний. Попередні відповіді збережено. Введіть назву міста ще раз, щоб повторити пошук.";
+      const warehouseUnavailable = "Сервіс Нової пошти тимчасово недоступний. Попередні відповіді збережено. Введіть номер відділення чи поштомату ще раз, щоб повторити пошук.";
+
+      // City search from text, or the existing repick button.
+      if (((subStep === "ua_city_input" || subStep === "ua_city_select" || subStep === "ua_branch_select") && incoming.updateType === "message") ||
+          ((subStep === "ua_branch_select" || subStep === "ua_branch_number_input") && incoming.updateType === "callback_query" && replyValue === "np_city_repick")) {
+        const cityQuery = (incoming.updateType === "message" ? replyValue ?? "" : state.q7CityQuery ?? "").trim();
+        if (!cityQuery) { await retryCity("Введіть назву міста."); return; }
+        const npKey = await readNpKey();
+        if (!npKey) { await retryCity(cityUnavailable); return; }
+        let cities: NovaPoshtaCity[];
+        try { cities = await searchCitiesForSchool(school.id, npKey, cityQuery); }
+        catch { await retryCity(cityUnavailable); return; }
+        if (cities.length === 0) { await retryCity("Міста не знайдено. Спробуйте інший запит."); return; }
+        const totalCityPages = Math.max(1, Math.ceil(cities.length / NP_CITY_PAGE_SIZE));
+        await prisma.userSession.update({
+          where: { id: session.id },
+          data: { state: { ...resetNovaPoshtaCitySelection(state), q7SubStep: "ua_city_select", q7CityQuery: cityQuery, q7CityPage: 0 } as Prisma.InputJsonValue },
+        });
+        await telegramClient.sendMessage({ botToken: school.telegramBotToken, chatId: incoming.chatId,
+          text: `Оберіть місто (стор. 1/${totalCityPages}):`, replyMarkup: { inline_keyboard: buildCityChoiceKeyboard(cities, 0) },
+        });
         return;
       }
 
-      // --- UA: city list pages (np_city_next / np_city_prev before np_city:*) ---
-      if (subStep === "ua_city_select" && (replyValue === "np_city_next" || replyValue === "np_city_prev")) {
-        let npKey: string;
-        try {
-          const creds = await revealSchoolCredentials(school.id);
-          npKey = creds.novaPoshtaApiKey ?? "";
-        } catch {
-          npKey = "";
-        }
+      if (subStep === "ua_city_select" && incoming.updateType === "callback_query" && (replyValue === "np_city_next" || replyValue === "np_city_prev")) {
         const cityQuery = state.q7CityQuery;
-        if (!npKey || !cityQuery) {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Не вдалося завантажити список міст. Введіть лише назву населеного пункту для пошуку відділення Нової пошти.",
-          });
-          return;
-        }
+        const npKey = await readNpKey();
+        if (!npKey || !cityQuery) { await retryCity(cityUnavailable); return; }
         let cities: NovaPoshtaCity[];
-        try {
-          cities = await searchCities(npKey, cityQuery);
-        } catch {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Помилка пошуку міста. Спробуйте пізніше.",
-          });
-          return;
-        }
-        if (cities.length === 0) {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Міста не знайдено. Спробуйте інший запит.",
-          });
-          return;
-        }
+        try { cities = await searchCitiesForSchool(school.id, npKey, cityQuery); }
+        catch { await retryCity(cityUnavailable); return; }
+        if (cities.length === 0) { await retryCity("Міста не знайдено. Спробуйте інший запит."); return; }
         const totalCityPages = Math.max(1, Math.ceil(cities.length / NP_CITY_PAGE_SIZE));
         const lastCityPage = totalCityPages - 1;
         const curCity = Math.min(Math.max(0, state.q7CityPage ?? 0), lastCityPage);
-        const newCityPage =
-          replyValue === "np_city_next"
-            ? Math.min(curCity + 1, lastCityPage)
-            : Math.max(0, curCity - 1);
-        await prisma.userSession.update({
-          where: { id: session.id },
-          data: {
-            state: { ...state, q7CityPage: newCityPage } as Prisma.InputJsonValue,
-          },
-        });
-        const cityButtons = buildCityChoiceKeyboard(cities, newCityPage);
+        const newCityPage = replyValue === "np_city_next" ? Math.min(curCity + 1, lastCityPage) : Math.max(0, curCity - 1);
+        await prisma.userSession.update({ where: { id: session.id }, data: { state: { ...state, q7CityPage: newCityPage } as Prisma.InputJsonValue } });
         await replaceCallbackListMessage(telegramClient, school.telegramBotToken, incoming, {
           text: `Оберіть місто (стор. ${newCityPage + 1}/${totalCityPages}):`,
-          replyMarkup: { inline_keyboard: cityButtons },
+          replyMarkup: { inline_keyboard: buildCityChoiceKeyboard(cities, newCityPage) },
         });
         return;
       }
 
-      // --- UA: city selected (callback np_city:Ref) → ask branch number ---
-      // Дозволяємо ua_branch_select: натискання міста з попереднього повідомлення після зміни кроку.
-      if (
-        (subStep === "ua_city_select" || subStep === "ua_branch_select") &&
-        replyValue?.startsWith("np_city:")
-      ) {
+      if ((subStep === "ua_city_select" || subStep === "ua_branch_select") && incoming.updateType === "callback_query" && replyValue?.startsWith("np_city:")) {
         const cityRef = replyValue.slice("np_city:".length);
-        let npKey: string;
-        try {
-          const creds = await revealSchoolCredentials(school.id);
-          npKey = creds.novaPoshtaApiKey ?? "";
-        } catch {
-          npKey = "";
-        }
-
-        // Get city name from recent search cache (best-effort).
-        let cityName = "—";
-        if (npKey && state.q7CityQuery) {
-          try {
-            const cities = await searchCities(npKey, state.q7CityQuery);
-            const c = cities.find((x) => x.ref === cityRef);
-            if (c) cityName = c.name;
-          } catch {
-            /* ignore */
-          }
-        }
-
-        await prisma.userSession.update({
-          where: { id: session.id },
-          data: {
-            state: {
-              ...state,
-              deliveryCity: cityName,
-              q7CityRef: cityRef,
-              q7SubStep: "ua_branch_number_input",
-              q7CityPage: undefined,
-              q7WarehousePage: undefined,
-              q7WarehouseQuery: undefined,
-              deliveryBranch: undefined,
-            } as Prisma.InputJsonValue,
-          },
-        });
-
-        await telegramClient.sendMessage({
-          botToken: school.telegramBotToken,
-          chatId: incoming.chatId,
+        const npKey = await readNpKey();
+        if (!npKey || !state.q7CityQuery) { await retryCity(cityUnavailable); return; }
+        let cityName: string | undefined;
+        try { cityName = verifiedCityName(await searchCitiesForSchool(school.id, npKey, state.q7CityQuery), cityRef); }
+        catch { await retryCity(cityUnavailable); return; }
+        if (!cityName) { await retryCity("Не вдалося підтвердити місто. Введіть назву міста для повторного пошуку."); return; }
+        await prisma.userSession.update({ where: { id: session.id }, data: { state: {
+          ...resetNovaPoshtaWarehouseSelection(state), deliveryCity: cityName, q7CityRef: cityRef, q7CityPage: undefined,
+        } as Prisma.InputJsonValue } });
+        await telegramClient.sendMessage({ botToken: school.telegramBotToken, chatId: incoming.chatId,
           text: "Введіть номер відділення чи поштомату (наприклад: `12345` або `№12345`).",
-          replyMarkup: {
-            inline_keyboard: [[{ text: "🔙 Обрати інше місто", callback_data: "np_city_repick" }]],
-          },
+          replyMarkup: { inline_keyboard: [[{ text: "🔙 Обрати інше місто", callback_data: "np_city_repick" }]] },
         });
         return;
       }
 
-      // --- UA: branch number input (message) → fetch + show filtered warehouses ---
       if (subStep === "ua_branch_number_input" && incoming.updateType === "message") {
-        const queryRaw = replyValue ?? "";
-        const query = queryRaw.trim();
-        if (!query) {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Введіть номер відділення чи поштомату.",
-          });
-          return;
-        }
-
+        const query = (replyValue ?? "").trim();
         const cityRef = state.q7CityRef;
-        if (!cityRef) {
-          await prisma.userSession.update({
-            where: { id: session.id },
-            data: {
-              state: {
-                ...state,
-                q7SubStep: "ua_city_input",
-                q7CityRef: undefined,
-                q7WarehouseQuery: undefined,
-                q7WarehousePage: undefined,
-              } as Prisma.InputJsonValue,
-            },
-          });
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Спочатку оберіть місто. Введіть назву міста.",
-          });
-          return;
+        if (!cityRef || !state.q7CityQuery || !isNovaPoshtaDisplayName(state.deliveryCity, cityRef)) {
+          await retryCity("Спочатку оберіть місто. Введіть назву міста."); return;
         }
-
-        let npKey: string;
-        try {
-          const creds = await revealSchoolCredentials(school.id);
-          npKey = creds.novaPoshtaApiKey ?? "";
-        } catch {
-          npKey = "";
-        }
-
-        // Manual fallback when we don't have Nova Poshta credentials.
-        if (!npKey) {
-          await prisma.userSession.update({
-            where: { id: session.id },
-            data: {
-              currentStep: "q8_score",
-              state: {
-                ...state,
-                deliveryBranch: query,
-                q7SubStep: undefined,
-                q7CityRef: undefined,
-                q7CityQuery: undefined,
-                q7CityPage: undefined,
-                q7WarehousePage: undefined,
-                q7WarehouseQuery: undefined,
-              } as Prisma.InputJsonValue,
-            },
-          });
-          await sendTemplateMessage(
-            school,
-            telegramClient,
-            incoming.chatId,
-            "q8_score",
-            TEMPLATE_FALLBACKS.q8_score,
-            {},
-            scoreReplyMarkup(),
-          );
-          return;
-        }
-
+        if (!query) { await retryWarehouse("Введіть номер відділення чи поштомату."); return; }
+        const npKey = await readNpKey();
+        if (!npKey) { await retryWarehouse(warehouseUnavailable); return; }
         let warehouses: NovaPoshtaWarehouse[];
-        try {
-          warehouses = await getWarehouses(npKey, cityRef);
-        } catch {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Помилка API Нової Пошти. Спробуйте пізніше або введіть інший номер.",
-          });
-          // Keep current substep so user can retry.
-          await prisma.userSession.update({
-            where: { id: session.id },
-            data: { state: { ...state, q7WarehouseQuery: query } as Prisma.InputJsonValue },
-          });
-          return;
-        }
-
+        try { warehouses = await getWarehousesForSchool(school.id, npKey, cityRef); }
+        catch { await retryWarehouse(warehouseUnavailable); return; }
         const filtered = filterWarehousesByUserQuery(warehouses, query);
+        if (filtered.length === 0) { await retryWarehouse("Не знайдено відділень/поштоматів. Спробуйте інший номер."); return; }
         const totalPages = Math.max(1, Math.ceil(filtered.length / NP_WAREHOUSE_PAGE_SIZE));
-
-        if (filtered.length === 0) {
-          await prisma.userSession.update({
-            where: { id: session.id },
-            data: { state: { ...state, q7WarehouseQuery: query } as Prisma.InputJsonValue },
-          });
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: `Не знайдено відділень/поштоматів за запитом: "${query}". Спробуйте інший номер.`,
-          });
-          return;
-        }
-
-        await prisma.userSession.update({
-          where: { id: session.id },
-          data: {
-            state: {
-              ...state,
-              q7SubStep: "ua_branch_select",
-              q7WarehouseQuery: query,
-              q7WarehousePage: 0,
-            } as Prisma.InputJsonValue,
-          },
-        });
-
-        await telegramClient.sendMessage({
-          botToken: school.telegramBotToken,
-          chatId: incoming.chatId,
-          text: `Оберіть відділення чи поштомат (стор. 1/${totalPages}):`,
-          replyMarkup: { inline_keyboard: buildWarehouseChoiceKeyboard(filtered, 0) },
+        await prisma.userSession.update({ where: { id: session.id }, data: { state: {
+          ...state, q7SubStep: "ua_branch_select", q7WarehouseQuery: query, q7WarehousePage: 0, deliveryBranch: undefined,
+        } as Prisma.InputJsonValue } });
+        await telegramClient.sendMessage({ botToken: school.telegramBotToken, chatId: incoming.chatId,
+          text: `Оберіть відділення чи поштомат (стор. 1/${totalPages}):`, replyMarkup: { inline_keyboard: buildWarehouseChoiceKeyboard(filtered, 0) },
         });
         return;
       }
 
-      // --- UA: зі списку відділень — знову список міст (той самий пошуковий запит) ---
-      if (
-        (subStep === "ua_branch_select" || subStep === "ua_branch_number_input") &&
-        replyValue === "np_city_repick"
-      ) {
-        let npKey: string;
-        try {
-          const creds = await revealSchoolCredentials(school.id);
-          npKey = creds.novaPoshtaApiKey ?? "";
-        } catch {
-          npKey = "";
-        }
-        const cityQuery = state.q7CityQuery;
-        if (!npKey || !cityQuery) {
-          await prisma.userSession.update({
-            where: { id: session.id },
-            data: {
-              state: {
-                ...state,
-                q7SubStep: "ua_city_input",
-                q7CityRef: undefined,
-                q7WarehousePage: undefined,
-              q7WarehouseQuery: undefined,
-                q7CityPage: undefined,
-                deliveryCity: undefined,
-                deliveryBranch: undefined,
-              } as Prisma.InputJsonValue,
-            },
-          });
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Введіть лише назву населеного пункту для пошуку відділення Нової пошти.",
-          });
-          return;
-        }
-        let cities: NovaPoshtaCity[];
-        try {
-          cities = await searchCities(npKey, cityQuery);
-        } catch {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Помилка пошуку міста. Спробуйте пізніше.",
-          });
-          return;
-        }
-        if (cities.length === 0) {
-          await prisma.userSession.update({
-            where: { id: session.id },
-            data: {
-              state: {
-                ...state,
-                q7SubStep: "ua_city_input",
-                q7CityRef: undefined,
-                q7WarehousePage: undefined,
-                q7CityPage: undefined,
-                deliveryCity: undefined,
-                deliveryBranch: undefined,
-              } as Prisma.InputJsonValue,
-            },
-          });
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Міста не знайдено. Введіть інший запит:",
-          });
-          return;
-        }
-        const totalCityPages = Math.max(1, Math.ceil(cities.length / NP_CITY_PAGE_SIZE));
-        const cityButtons = buildCityChoiceKeyboard(cities, 0);
-        await prisma.userSession.update({
-          where: { id: session.id },
-          data: {
-            state: {
-              ...state,
-              q7SubStep: "ua_city_select",
-              q7CityPage: 0,
-              q7CityRef: undefined,
-              q7WarehousePage: undefined,
-              deliveryCity: undefined,
-              deliveryBranch: undefined,
-            } as Prisma.InputJsonValue,
-          },
-        });
-        await telegramClient.sendMessage({
-          botToken: school.telegramBotToken,
-          chatId: incoming.chatId,
-          text: `Оберіть місто (стор. 1/${totalCityPages}):`,
-          replyMarkup: { inline_keyboard: cityButtons },
-        });
-        return;
+      if (subStep === "ua_branch_select" && incoming.updateType === "callback_query" && replyValue === "np_wh_requery") {
+        await retryWarehouse("Введіть номер відділення чи поштомату."); return;
       }
 
-      // --- UA: requery branch number (inline button) ---
-      if (subStep === "ua_branch_select" && replyValue === "np_wh_requery") {
-        await prisma.userSession.update({
-          where: { id: session.id },
-          data: {
-            state: {
-              ...state,
-              q7SubStep: "ua_branch_number_input",
-              q7WarehousePage: undefined,
-            } as Prisma.InputJsonValue,
-          },
-        });
-        await telegramClient.sendMessage({
-          botToken: school.telegramBotToken,
-          chatId: incoming.chatId,
-          text: "Введіть номер відділення чи поштомату.",
-        });
-        return;
-      }
-
-      // --- UA: warehouse pages (np_wh_next / np_wh_prev must run before np_wh:*) ---
-      if (subStep === "ua_branch_select" && (replyValue === "np_wh_next" || replyValue === "np_wh_prev")) {
-        let npKey: string;
-        try {
-          const creds = await revealSchoolCredentials(school.id);
-          npKey = creds.novaPoshtaApiKey ?? "";
-        } catch {
-          npKey = "";
-        }
+      if (subStep === "ua_branch_select" && incoming.updateType === "callback_query" && (replyValue === "np_wh_next" || replyValue === "np_wh_prev")) {
         const cityRef = state.q7CityRef;
-        if (!npKey || !cityRef) {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Не вдалося завантажити відділення. Спробуйте обрати місто ще раз.",
-          });
-          return;
+        if (!cityRef || !state.q7CityQuery || !isNovaPoshtaDisplayName(state.deliveryCity, cityRef)) {
+          await retryCity("Спочатку оберіть місто. Введіть назву міста."); return;
         }
+        const npKey = await readNpKey();
+        if (!npKey) { await retryWarehouse(warehouseUnavailable); return; }
         let warehouses: NovaPoshtaWarehouse[];
-        try {
-          warehouses = await getWarehouses(npKey, cityRef);
-        } catch {
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Помилка API Нової Пошти. Спробуйте пізніше.",
-          });
-          return;
-        }
-
-        const filtered =
-          state.q7WarehouseQuery && state.q7WarehouseQuery.trim().length > 0
-            ? filterWarehousesByUserQuery(warehouses, state.q7WarehouseQuery)
-            : warehouses;
-        if (filtered.length === 0) {
-          await prisma.userSession.update({
-            where: { id: session.id },
-            data: {
-              state: {
-                ...state,
-                q7SubStep: "ua_branch_number_input",
-                q7WarehousePage: undefined,
-              } as Prisma.InputJsonValue,
-            },
-          });
-          await telegramClient.sendMessage({
-            botToken: school.telegramBotToken,
-            chatId: incoming.chatId,
-            text: "Не вдалося знайти відділення за попереднім номером. Введіть інший номер.",
-          });
-          return;
-        }
-
+        try { warehouses = await getWarehousesForSchool(school.id, npKey, cityRef); }
+        catch { await retryWarehouse(warehouseUnavailable); return; }
+        const filtered = state.q7WarehouseQuery?.trim() ? filterWarehousesByUserQuery(warehouses, state.q7WarehouseQuery) : warehouses;
+        if (filtered.length === 0) { await retryWarehouse("Не вдалося знайти відділення за попереднім номером. Введіть інший номер."); return; }
         const totalPages = Math.max(1, Math.ceil(filtered.length / NP_WAREHOUSE_PAGE_SIZE));
         const lastPage = totalPages - 1;
         const cur = Math.min(Math.max(0, state.q7WarehousePage ?? 0), lastPage);
-        const newPage =
-          replyValue === "np_wh_next" ? Math.min(cur + 1, lastPage) : Math.max(0, cur - 1);
-        await prisma.userSession.update({
-          where: { id: session.id },
-          data: {
-            state: { ...state, q7WarehousePage: newPage } as Prisma.InputJsonValue,
-          },
-        });
-        const buttons = buildWarehouseChoiceKeyboard(filtered, newPage);
+        const newPage = replyValue === "np_wh_next" ? Math.min(cur + 1, lastPage) : Math.max(0, cur - 1);
+        await prisma.userSession.update({ where: { id: session.id }, data: { state: { ...state, q7WarehousePage: newPage } as Prisma.InputJsonValue } });
         await replaceCallbackListMessage(telegramClient, school.telegramBotToken, incoming, {
           text: `Номер відділення Нової Пошти (стор. ${newPage + 1}/${totalPages}):`,
-          replyMarkup: { inline_keyboard: buttons },
+          replyMarkup: { inline_keyboard: buildWarehouseChoiceKeyboard(filtered, newPage) },
         });
         return;
       }
 
-      // --- UA: branch selected (callback np_wh:Ref) → go to q8 ---
-      if (subStep === "ua_branch_select" && replyValue?.startsWith("np_wh:")) {
+      if (subStep === "ua_branch_select" && incoming.updateType === "callback_query" && replyValue?.startsWith("np_wh:")) {
         const whRef = replyValue.slice("np_wh:".length);
-        let branchDesc = whRef;
-        try {
-          const creds = await revealSchoolCredentials(school.id);
-          const npKey = creds.novaPoshtaApiKey ?? "";
-          const cityRef = state.q7CityRef;
-          if (npKey && cityRef) {
-            const warehouses = await getWarehouses(npKey, cityRef);
-            const wh = warehouses.find((w) => w.ref === whRef);
-            if (wh) branchDesc = wh.description;
-          }
-        } catch {
-          /* use ref */
+        const cityRef = state.q7CityRef;
+        const cityQuery = state.q7CityQuery;
+        if (!cityRef || !cityQuery || !isNovaPoshtaDisplayName(state.deliveryCity, cityRef)) {
+          await retryCity("Спочатку оберіть місто. Введіть назву міста."); return;
         }
-        await prisma.userSession.update({
-          where: { id: session.id },
-          data: {
-            currentStep: "q8_score",
-            state: {
-              ...state,
-              deliveryBranch: branchDesc,
-              q7SubStep: undefined,
-              q7CityRef: undefined,
-              q7CityQuery: undefined,
-              q7CityPage: undefined,
-              q7WarehousePage: undefined,
-              q7WarehouseQuery: undefined,
-            } as Prisma.InputJsonValue,
-          },
-        });
-        await sendTemplateMessage(
-          school,
-          telegramClient,
-          incoming.chatId,
-          "q8_score",
-          TEMPLATE_FALLBACKS.q8_score,
-          {},
-          scoreReplyMarkup(),
-        );
+        const npKey = await readNpKey();
+        if (!npKey) { await retryWarehouse(warehouseUnavailable); return; }
+        if (!state.q7WarehouseQuery?.trim()) { await retryWarehouse("Введіть номер відділення чи поштомату для пошуку."); return; }
+        // Revalidate the city as well: an older session may hold a stale selection.
+        let cityName: string | undefined;
+        try { cityName = verifiedCityName(await searchCitiesForSchool(school.id, npKey, cityQuery), cityRef); }
+        catch { await retryCity(cityUnavailable); return; }
+        if (!cityName) { await retryCity("Не вдалося підтвердити місто. Введіть назву міста для повторного пошуку."); return; }
+        let branchDesc: string | undefined;
+        try {
+          const warehouses = await getWarehousesForSchool(school.id, npKey, cityRef);
+          const filtered = state.q7WarehouseQuery?.trim() ? filterWarehousesByUserQuery(warehouses, state.q7WarehouseQuery) : warehouses;
+          branchDesc = verifiedWarehouseDescription(filtered, cityRef, whRef);
+        } catch { await retryWarehouse(warehouseUnavailable); return; }
+        if (!branchDesc) { await retryWarehouse("Не вдалося підтвердити відділення. Введіть номер відділення чи поштомату ще раз."); return; }
+        await prisma.userSession.update({ where: { id: session.id }, data: {
+          currentStep: "q8_score", state: { ...state, deliveryCity: cityName, deliveryBranch: branchDesc,
+            q7SubStep: undefined, q7CityRef: undefined, q7CityQuery: undefined, q7CityPage: undefined,
+            q7WarehousePage: undefined, q7WarehouseQuery: undefined } as Prisma.InputJsonValue,
+        } });
+        await sendTemplateMessage(school, telegramClient, incoming.chatId, "q8_score", TEMPLATE_FALLBACKS.q8_score, {}, scoreReplyMarkup());
         return;
+      }
+
+      // A stale list button must not advance or restart the delivery questionnaire.
+      if (subStep === "ua_city_input" || subStep === "ua_city_select") {
+        await retryCity("Введіть назву міста для повторного пошуку Нової пошти."); return;
+      }
+      if (subStep === "ua_branch_number_input" || subStep === "ua_branch_select") {
+        await retryWarehouse("Введіть номер відділення чи поштомату для повторного пошуку."); return;
       }
 
       // Fallback: re-send q7 choice if no match
@@ -2684,19 +2311,19 @@ export async function processTelegramDialog(input: DialogProcessInput) {
       await notifyPracticesBotAboutCompletion({
         telegramUserId:
           incoming.telegramUserId,
-      
+
         telegramUsername:
           incoming.telegramUsername,
-      
+
         studentName:
           finalState.studentNameUa ?? "",
-      
+
         courseIds:
           application.courses.map(
             (course) => course.courseId,
           ),
       });
-      
+
       await prisma.userSession.update({
         where: { id: session.id },
         data: {
