@@ -178,6 +178,8 @@ model TelegramUpdateLog {
 
   @@unique([schoolId, updateId])
   @@index([schoolId, createdAt])
+  @@index([schoolId, chatId])
+  @@index([schoolId, telegramUserId])
 }
 
 model OutgoingMessageLog {
