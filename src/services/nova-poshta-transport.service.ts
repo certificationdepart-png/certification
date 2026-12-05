@@ -6,7 +6,7 @@ export class NovaPoshtaRequestError extends Error {
     this.name = "NovaPoshtaRequestError";
   }
 }
-const URL = "https://api.novaposhta.ua/v2.0/json/";
+const API_URL = "https://api.novaposhta.ua/v2.0/json/";
 const MAX_ATTEMPTS = 3;
 const TIMEOUT_MS = 5_000;
 const MAX_RETRY_WAIT_MS = 2_000;
@@ -43,7 +43,31 @@ export async function requestNovaPoshta<T>(
     let wait = 500 * 2 ** attempt;
     const signal = AbortSignal.timeout(TIMEOUT_MS);
     try {
-      const response = await fetchImpl(URL, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal, redirect: "error", cache: "no-store" });
+      let response = await fetchImpl(API_URL, { method: "POST", headers: { "Content-Type": "application/json" }, body, signal, redirect: method === "getWarehouses" ? "manual" : "error", cache: "no-store" });
+      // The warehouse directory can be served through a single NP CDN GET.
+      // Never forward the original POST body or credentials to the CDN.
+      if (method === "getWarehouses" && response.status === 303) {
+        const location = response.headers.get("Location");
+        let target: URL;
+        try {
+          if (!location) throw new Error("Missing location");
+          target = new URL(location, API_URL);
+        } catch {
+          throw new NovaPoshtaRequestError("HTTP_ERROR");
+        }
+        if (target.protocol !== "https:" || target.hostname !== "api-cdn.novaposhta.ua" ||
+            target.port || target.username || target.password || target.hash) {
+          throw new NovaPoshtaRequestError("HTTP_ERROR");
+        }
+        response = await fetchImpl(target.href, {
+          method: "GET", signal, redirect: "manual", cache: "no-store", credentials: "omit",
+        });
+        if (response.status >= 300 && response.status < 400) {
+          throw new NovaPoshtaRequestError("HTTP_ERROR");
+        }
+      } else if (response.status >= 300 && response.status < 400) {
+        throw new NovaPoshtaRequestError("HTTP_ERROR");
+      }
       if (response.status === 429) {
         failure = new NovaPoshtaRequestError("RATE_LIMIT");
         wait = Math.max(wait, retryAfterMs(response.headers.get("Retry-After"), now()));
@@ -58,7 +82,14 @@ export async function requestNovaPoshta<T>(
         const raw: unknown = await response.json();
         if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw new NovaPoshtaRequestError("INVALID_RESPONSE");
         const payload = raw as Record<string, unknown>;
-        if (payload.success === false) throw new NovaPoshtaRequestError(keyRejected(payload) ? "KEY_REJECTED" : "API_REJECTED");
+        if (payload.success === false) {
+          if (keyRejected(payload)) throw new NovaPoshtaRequestError("KEY_REJECTED");
+          if (Array.isArray(payload.errorCodes) && payload.errorCodes.some(code => code === "20000401501" || code === 20000401501)) {
+            // A logical rate limit has no reliable Retry-After. Do not burst-retry it.
+            throw new NovaPoshtaRequestError("RATE_LIMIT");
+          }
+          throw new NovaPoshtaRequestError("API_REJECTED");
+        }
         if (payload.success !== true || !Array.isArray(payload.data)) throw new NovaPoshtaRequestError("INVALID_RESPONSE");
         if (payload.data.some(row => !row || typeof row !== "object" || Array.isArray(row))) throw new NovaPoshtaRequestError("INVALID_RESPONSE");
         return payload.data as T[];
