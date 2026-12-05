@@ -2,6 +2,7 @@ import { prisma } from "@/lib/db";
 import { decryptSecret } from "@/lib/crypto";
 import { env } from "@/lib/env";
 import { logger } from "@/lib/logger";
+import { followupRetryAt, readFollowupRetryAfter } from "@/services/telegram/followup-retry.service";
 
 /**
  * Separate dispatcher for certificate follow-ups. Never shares the legacy Outbox
@@ -53,8 +54,8 @@ async function claimNext(activatedAt: Date): Promise<ClaimedEvent | null> {
         AND status = 'pending'
         -- Secondary safety fence: all legacy events have cuid IDs, new ones have followup: prefix.
         AND id LIKE 'followup:%'
-        AND "createdAt" >= ${activatedAt}
-        AND "nextAttemptAt" <= NOW()
+        AND "createdAt" >= (${activatedAt.toISOString()}::timestamptz AT TIME ZONE 'UTC')
+        AND "nextAttemptAt" <= (clock_timestamp() AT TIME ZONE 'UTC')
       ORDER BY "nextAttemptAt" ASC, "createdAt" ASC
       LIMIT 1
       FOR UPDATE SKIP LOCKED
@@ -62,7 +63,7 @@ async function claimNext(activatedAt: Date): Promise<ClaimedEvent | null> {
     UPDATE public."OutboxEvent" e
     SET status = 'processing',
         "attemptCount" = e."attemptCount" + 1,
-        "updatedAt" = NOW()
+        "updatedAt" = clock_timestamp() AT TIME ZONE 'UTC'
     FROM candidate
     WHERE e.id = candidate.id
     RETURNING e.id, e."schoolId", e."applicationId", e.payload, e."attemptCount";
@@ -84,7 +85,7 @@ async function setStatus(id: string, status: "completed" | "cancelled" | "failed
   });
 }
 
-type SendResult = "sent" | "rate_limited" | "permanent_failure" | "uncertain";
+type SendResult = "sent" | "permanent_failure" | "uncertain" | { kind: "rate_limited"; retryAfterSeconds: number | null };
 
 async function sendOnce(botToken: string, chatId: string, text: string): Promise<SendResult> {
   try {
@@ -94,7 +95,9 @@ async function sendOnce(botToken: string, chatId: string, text: string): Promise
       body: JSON.stringify({ chat_id: chatId, text }),
       signal: AbortSignal.timeout(8_000),
     });
-    if (response.status === 429) return "rate_limited";
+    if (response.status === 429) {
+      return { kind: "rate_limited", retryAfterSeconds: await readFollowupRetryAfter(response) };
+    }
     if (response.status >= 400 && response.status < 500) return "permanent_failure";
     if (!response.ok) return "uncertain";
     // A valid 200 JSON response with ok:true confirms acceptance by Telegram.
@@ -175,12 +178,12 @@ export async function processDelayedFollowups(limit = 5): Promise<FollowupStats>
         }
         continue;
       }
-      if (result === "rate_limited") {
+      if (typeof result === "object" && result.kind === "rate_limited") {
         if (event.attemptCount >= 4) {
           await setStatus(event.id, "failed", "Telegram rate limited after 4 attempts");
           stats.failed++;
         } else {
-          await setStatus(event.id, "pending", "Telegram rate limit", new Date(Date.now() + 5 * event.attemptCount * 60_000));
+          await setStatus(event.id, "pending", "Telegram rate limit", followupRetryAt(event.attemptCount, result.retryAfterSeconds));
           stats.deferred++;
         }
         continue;

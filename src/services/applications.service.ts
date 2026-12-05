@@ -3,10 +3,12 @@ import type { Prisma } from "@prisma/client";
 
 import { prisma } from "@/lib/db";
 import { logger } from "@/lib/logger";
-import { enqueueSyncJob, upsertApplicationRow } from "@/services/google-sheets-sync.service";
+import { enqueueSyncJob, processSyncJobById } from "@/services/google-sheets-sync.service";
 import { NotFoundError } from "@/services/errors";
 import { enqueueApplicationStatusChangedEvent, enqueueDelayedCertFollowup } from "@/services/outbox.service";
-import { sendConfirmationNotifications, sendRejectionNotification } from "@/services/telegram/telegram-notification.service";
+import { sendConfirmationNotifications } from "@/services/telegram/telegram-notification.service";
+import { randomUUID as newRejectionHistoryId } from "node:crypto";
+import { buildRejectionEvent, processRejectionNotificationById } from "@/services/telegram/rejection-delivery.service";
 
 export type ListApplicationsFilters = {
   schoolId?: string;
@@ -121,23 +123,53 @@ export async function getApplicationScreenshot(
   return screenshot;
 }
 
-async function syncApplicationRowBestEffort(schoolId: string, applicationId: string): Promise<void> {
-  try {
-    await upsertApplicationRow(schoolId, applicationId);
-  } catch (error) {
-    const message = error instanceof Error ? error.message : String(error);
-    logger.error("Realtime Google Sheets upsert failed (best-effort)", { applicationId, schoolId, message });
+/**
+ * Create a durable sync job before the status event.
+ * Outbox must not enqueue another job when sync is already tracked.
+ */
+async function syncApplicationStatusBestEffort(
+  schoolId: string,
+  applicationId: string,
+  newStatus: ApplicationStatus,
+): Promise<void> {
+  let syncJobId: string | undefined;
 
-    try {
-      await enqueueSyncJob(schoolId, applicationId);
-    } catch (queueError) {
-      const queueMessage = queueError instanceof Error ? queueError.message : String(queueError);
-      logger.error("Failed to enqueue Google Sheets sync fallback", {
-        applicationId,
-        schoolId,
-        message: queueMessage,
-      });
-    }
+  try {
+    syncJobId = await enqueueSyncJob(
+      schoolId,
+      applicationId,
+    );
+  } catch (error) {
+    logger.error("Failed to enqueue status sync job", {
+      applicationId,
+      schoolId,
+      message: error instanceof Error
+        ? error.message
+        : String(error),
+    });
+  }
+
+  // Without a durable job, keep the original outbox fallback.
+  await enqueueApplicationStatusChangedEvent({
+    applicationId,
+    schoolId,
+    newStatus,
+    ...(syncJobId ? { syncJobId } : {}),
+  });
+
+  if (!syncJobId) return;
+
+  try {
+    await processSyncJobById(syncJobId);
+  } catch (error) {
+    logger.error("Realtime status sync failed", {
+      applicationId,
+      schoolId,
+      syncJobId,
+      message: error instanceof Error
+        ? error.message
+        : String(error),
+    });
   }
 }
 
@@ -200,19 +232,20 @@ export async function updateApplicationStatus(
     }),
   ]);
 
-  await enqueueApplicationStatusChangedEvent({
-    applicationId: id,
+  await syncApplicationStatusBestEffort(
     schoolId,
+    id,
     newStatus,
-  });
-
-  // Real-time best-effort Sheets update for admin-driven status changes.
-  // If it fails, queue an explicit fallback job immediately instead of waiting for outbox processing.
-  await syncApplicationRowBestEffort(schoolId, id);
+  );
 
   /** Не покладатися лише на outbox/cron: work-scope — підтвердження користувачу одразу після дії менеджера. */
   if (newStatus === "approved") {
-    await sendConfirmationNotifications(id);
+    try {
+      await sendConfirmationNotifications(id);
+    } catch {
+      // The status and its Outbox event are already stored. Keep follow-up scheduling independent.
+      logger.warn("Immediate confirmation notification not completed", { applicationId: id, schoolId });
+    }
 
     for (const ac of application.courses) {
       if (ac.course.delayedMessageEnabled && ac.course.delayedMessageText?.trim()) {
@@ -254,6 +287,11 @@ export async function rejectApplication(
   const fromStatus = existing.status;
   const now = new Date();
 
+  const historyId = newRejectionHistoryId();
+  const rejectionEvent = buildRejectionEvent({
+    applicationId: id, schoolId, historyId, rejectionReasonId,
+    messageText: reason.messageText,
+  });
   await prisma.$transaction([
     prisma.application.update({
       where: { id },
@@ -261,19 +299,28 @@ export async function rejectApplication(
     }),
     prisma.applicationStatusHistory.create({
       data: {
+        id: historyId,
         applicationId: id,
         fromStatus,
         toStatus: "rejected",
         changedByUserId: userId ?? null,
       },
     }),
+    prisma.outboxEvent.create({ data: rejectionEvent }),
   ]);
 
-  await enqueueApplicationStatusChangedEvent({ applicationId: id, schoolId, newStatus: "rejected" });
+  await syncApplicationStatusBestEffort(
+    schoolId,
+    id,
+    "rejected",
+  );
 
-  await syncApplicationRowBestEffort(schoolId, id);
-
-  await sendRejectionNotification(id, reason.messageText);
+  try {
+    await processRejectionNotificationById(rejectionEvent.id);
+  } catch {
+    // Durable event already exists. Do not invalidate the manager's status change.
+    logger.warn("Immediate rejection notification not completed", { applicationId: id, schoolId, eventId: rejectionEvent.id });
+  }
 }
 
 export type ChatHistoryEntry = {

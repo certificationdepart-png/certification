@@ -18,6 +18,7 @@ model User {
 
   sessions  Session[]
   accounts  Account[]
+  schoolAccess SchoolManagerAccess[]
 }
 
 model School {
@@ -43,7 +44,32 @@ model School {
   outboxEvents          OutboxEvent[]
   rejectionReasons      RejectionReason[]
 
+  managers SchoolManagerAccess[]
   @@index([createdAt])
+}
+
+model SchoolManagerAccess {
+  id                    String   @id @default(cuid())
+  userId                String
+  user                  User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  schoolId              String
+  school                School   @relation(fields: [schoolId], references: [id], onDelete: Cascade)
+
+  canViewApplications   Boolean  @default(false)
+  canManageApplications Boolean  @default(false)
+  canDeleteApplications Boolean  @default(false)
+  canEditSchool         Boolean  @default(false)
+  canManageCourses      Boolean  @default(false)
+  canManageTemplates    Boolean  @default(false)
+  canManageSync         Boolean  @default(false)
+  canCreateSchool       Boolean  @default(false)
+
+  createdAt             DateTime @default(now())
+  updatedAt             DateTime @updatedAt
+
+  @@unique([userId, schoolId])
+  @@index([userId])
+  @@index([schoolId])
 }
 
 enum SessionStep {
@@ -152,6 +178,8 @@ model TelegramUpdateLog {
 
   @@unique([schoolId, updateId])
   @@index([schoolId, createdAt])
+  @@index([schoolId, chatId])
+  @@index([schoolId, telegramUserId])
 }
 
 model OutgoingMessageLog {
@@ -265,6 +293,10 @@ model SyncJob {
   id            String    @id @default(cuid())
   schoolId      String
   applicationId String
+  activeKey        String? @unique
+  requestedVersion Int     @default(1)
+  claimedVersion   Int?
+  claimToken       String?
   status        String
   attemptCount  Int       @default(0)
   lastError     String?
@@ -354,4 +386,95 @@ model Verification {
   updatedAt  DateTime @updatedAt
 
   @@unique([identifier, value])
+}
+
+model SheetsQuotaState {
+  id                String     @id
+  readReservations  DateTime[] @default([]) @db.Timestamptz(6)
+  writeReservations DateTime[] @default([]) @db.Timestamptz(6)
+  blockedUntil      DateTime?  @db.Timestamptz(6)
+}
+
+
+model SpreadsheetSyncLock {
+  spreadsheetId   String    @id
+  jobId           String    @unique
+  claimToken      String
+  lockToken       String
+  state           String    @default("held")
+  acquiredAt      DateTime  @default(now()) @db.Timestamptz(6)
+  reviewReason    String?
+  reviewRequiredAt DateTime? @db.Timestamptz(6)
+}
+
+model NotificationDelivery {
+  applicationId String
+  schoolId      String
+  kind          String
+  occurrenceKey String
+  status        String
+  claimToken    String?
+  attemptCount  Int       @default(1)
+  nextAttemptAt DateTime?
+  lastErrorCode String?
+  sentAt        DateTime?
+  createdAt     DateTime  @default(now())
+  updatedAt     DateTime  @updatedAt
+
+  @@id([applicationId, kind, occurrenceKey])
+  @@index([status, nextAttemptAt])
+  @@index([schoolId, status])
+}
+
+model SystemLog {
+  id              String    @id
+  runId           String
+  component       String
+  level           String
+  event           String
+  schoolId        String?
+  durationMs      Int?
+  processed       Int?
+  pending         Int?
+  apiReads        Int?
+  apiWrites       Int?
+  count           Int?
+  errorCode       String?
+  stopReason      String?
+  createdAt       DateTime  @default(now()) @db.Timestamptz(3)
+  sheetExportedAt DateTime? @db.Timestamptz(3)
+
+  @@index([createdAt, id])
+  @@index([runId])
+  @@index([schoolId, createdAt])
+  @@index([level, createdAt])
+  @@index([sheetExportedAt, createdAt, id])
+}
+
+model SystemLogExportState {
+  id            String    @id
+  spreadsheetId String
+  status        String
+  claimToken    String?
+  acquiredAt    DateTime? @db.Timestamptz(3)
+  updatedAt     DateTime  @updatedAt @db.Timestamptz(3)
+}
+
+model AdminAlertIncident {
+  event           String
+  schoolScope     String
+  incidentId      String   @unique
+  firstLogId      String
+  firstObservedAt DateTime @db.Timestamptz(3)
+  status          String
+  claimToken      String?
+  attemptCount    Int      @default(1)
+  nextAttemptAt   DateTime? @db.Timestamptz(3)
+  sentAt          DateTime? @db.Timestamptz(3)
+  resolvedAt      DateTime? @db.Timestamptz(3)
+  createdAt       DateTime @default(now()) @db.Timestamptz(3)
+  updatedAt       DateTime @updatedAt @db.Timestamptz(3)
+
+  @@id([event, schoolScope])
+  @@index([status, nextAttemptAt])
 }

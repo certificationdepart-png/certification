@@ -25,7 +25,7 @@ test('old daily cron cannot process delayed messages', () => {
 test('new dispatcher has a date fence and a new-event prefix fence', () => {
   const handler = read('src/services/delayed-followups.service.ts');
   assert.match(handler, /AND id LIKE 'followup:%'/);
-  assert.match(handler, /"createdAt" >= \$\{activatedAt\}/);
+  assert.match(handler, /AND "createdAt" >= \(\$\{activatedAt\.toISOString\(\)\}::timestamptz AT TIME ZONE 'UTC'\)/);
   assert.match(handler, /FOR UPDATE SKIP LOCKED/);
   assert.match(handler, /application\.status !== "approved"/);
 });

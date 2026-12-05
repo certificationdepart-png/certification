@@ -1,6 +1,10 @@
 import { prisma } from "@/lib/db";
+import { logger } from "@/lib/logger";
+import { readConfirmationDelivery, type ConfirmationKind } from "@/services/notification-delivery.service";
+import { deliverConfirmationOnce } from "@/services/telegram/telegram-confirmation-transport.service";
+import { ConfirmationDeliveryDeferredError, ConfirmationDeliveryReviewError } from "@/services/telegram/confirmation-delivery-errors";
 import { decryptSecret } from "@/lib/crypto";
-import { createTelegramClientWithLogging } from "@/services/telegram/telegram-client-with-logging";
+
 
 const AFTER_CONFIRMATION_FALLBACK =
   "Доброго дня, {{name}} 🫶\n\nДані для отримання сертифіката перевірено та прийнято ✅\nОчікуйте оформлення та відправку Ваших документів протягом {{days}} днів ✉️";
@@ -21,6 +25,63 @@ function substituteVariables(text: string, variables: Record<string, string>): s
   }, text);
 }
 
+type ConfirmationSnapshot = {
+  id: string;
+  schoolId: string;
+  chatId: string;
+  deliveryMode: string;
+};
+
+function deferConfirmation(): ConfirmationDeliveryDeferredError {
+  return new ConfirmationDeliveryDeferredError(new Date(Date.now() + 30_000));
+}
+
+async function stillRequiresConfirmation(application: ConfirmationSnapshot): Promise<boolean> {
+  const current = await prisma.application.findUnique({
+    where: { id: application.id },
+    select: { status: true, confirmationNotifiedAt: true, schoolId: true, chatId: true, deliveryMode: true },
+  });
+  if (!current || current.status !== "approved" || current.confirmationNotifiedAt) return false;
+  if (current.schoolId !== application.schoolId || current.chatId !== application.chatId || current.deliveryMode !== application.deliveryMode) {
+    throw deferConfirmation();
+  }
+  return true;
+}
+
+async function sendRegisteredConfirmation(
+  application: ConfirmationSnapshot,
+  kind: ConfirmationKind,
+  botToken: string,
+  text: string,
+): Promise<boolean> {
+  const key = { applicationId: application.id, schoolId: application.schoolId, kind };
+  const result = await deliverConfirmationOnce(key, botToken, { chat_id: application.chatId, text });
+
+  if (result === "sent") {
+    // The transport persisted sent before we reached this optional history write.
+    try {
+      await prisma.outgoingMessageLog.create({ data: { schoolId: application.schoolId, chatId: application.chatId, text } });
+    } catch {
+      logger.warn("Confirmation sent but outgoing-message log failed", { applicationId: application.id, schoolId: application.schoolId, kind });
+    }
+    return true;
+  }
+  if (result === "already_sent") return true;
+  if (result === "sending") throw deferConfirmation();
+  if (result === "retryable") {
+    // Read the persisted schedule, not an independently calculated backoff.
+    const state = await readConfirmationDelivery(key);
+    if (state?.status === "sent") return true;
+    if (state?.status === "sending") throw deferConfirmation();
+    if (state?.status === "retryable" && state.nextAttemptAt) {
+      throw new ConfirmationDeliveryDeferredError(new Date(Math.max(Date.now() + 1_000, state.nextAttemptAt.getTime())));
+    }
+    throw new ConfirmationDeliveryReviewError();
+  }
+  if (result === "not_eligible_or_missing" && !(await stillRequiresConfirmation(application))) return false;
+  throw new ConfirmationDeliveryReviewError();
+}
+
 export async function sendConfirmationNotifications(
   applicationId: string,
 ): Promise<void> {
@@ -36,7 +97,6 @@ export async function sendConfirmationNotifications(
   if (application.confirmationNotifiedAt) return;
 
   const botToken = decryptSecret(application.school.telegramBotTokenEnc);
-  const telegramClient = createTelegramClientWithLogging(application.schoolId);
   const maxDays =
     application.courses.length > 0
       ? Math.max(...application.courses.map((ac) => ac.course.daysToSend))
@@ -52,11 +112,7 @@ export async function sendConfirmationNotifications(
     days: String(maxDays),
   });
 
-  await telegramClient.sendMessage({
-    botToken,
-    chatId: application.chatId,
-    text: message1,
-  });
+  if (!(await sendRegisteredConfirmation(application, "after_confirmation", botToken, message1))) return;
 
   if (application.deliveryMode === "ua") {
     const novaPoshtaText = await getTemplateText(
@@ -64,34 +120,19 @@ export async function sendConfirmationNotifications(
       "nova_poshta_warning",
       NOVA_POSHTA_WARNING_FALLBACK,
     );
-    await telegramClient.sendMessage({
-      botToken,
-      chatId: application.chatId,
-      text: novaPoshtaText,
-    });
+    if (!(await sendRegisteredConfirmation(application, "nova_poshta_warning", botToken, novaPoshtaText))) return;
   }
 
-  await prisma.application.update({
-    where: { id: applicationId },
+  const marked = await prisma.application.updateMany({
+    where: {
+      id: applicationId,
+      schoolId: application.schoolId,
+      status: "approved",
+      chatId: application.chatId,
+      deliveryMode: application.deliveryMode,
+      confirmationNotifiedAt: null,
+    },
     data: { confirmationNotifiedAt: new Date() },
   });
-}
-
-export async function sendRejectionNotification(
-  applicationId: string,
-  messageText: string,
-): Promise<void> {
-  const application = await prisma.application.findUnique({
-    where: { id: applicationId },
-    select: {
-      chatId: true,
-      schoolId: true,
-      school: { select: { telegramBotTokenEnc: true } },
-    },
-  });
-  if (!application) return;
-
-  const botToken = decryptSecret(application.school.telegramBotTokenEnc);
-  const telegramClient = createTelegramClientWithLogging(application.schoolId);
-  await telegramClient.sendMessage({ botToken, chatId: application.chatId, text: messageText });
+  if (marked.count === 0 && await stillRequiresConfirmation(application)) throw deferConfirmation();
 }

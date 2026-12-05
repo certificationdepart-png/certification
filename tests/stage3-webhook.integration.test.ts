@@ -42,6 +42,7 @@ vi.mock("@/services/telegram/telegram-idempotency.service", () => ({
 
 vi.mock("@/services/google-sheets-sync.service", () => ({
   enqueueSyncJob: vi.fn().mockResolvedValue(undefined),
+  enqueueAndProcessSyncJob: vi.fn().mockResolvedValue(true),
   upsertApplicationRow: vi.fn().mockResolvedValue(undefined),
 }));
 
@@ -872,6 +873,9 @@ describe("stage3 dialog branches", () => {
   });
 
   it("q10_send creates parallel applications with screenshots isolated per session", async () => {
+    const syncMockForParallelTest = vi.mocked((await import("@/services/google-sheets-sync.service")).enqueueAndProcessSyncJob);
+    syncMockForParallelTest.mockClear();
+
     const sessionStates = {
       "session-a": {
         started: true,
@@ -977,5 +981,8 @@ describe("stage3 dialog branches", () => {
       "a-photo-2",
     ]);
     expect(appB?.screenshots.create.map((item: { fileId: string }) => item.fileId)).toEqual(["b-photo-1"]);
+    expect(syncMockForParallelTest).toHaveBeenCalledTimes(2);
+    expect(syncMockForParallelTest).toHaveBeenCalledWith("school-1", "app-111");
+    expect(syncMockForParallelTest).toHaveBeenCalledWith("school-1", "app-333");
   });
 });

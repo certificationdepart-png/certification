@@ -3,6 +3,7 @@ type CounterName =
   | "webhook.errors.total"
   | "sync.processed.total"
   | "sync.failed.total"
+  | "sync.quota.deferred.total"
   | "outbox.processed.total"
   | "outbox.failed.total";
 
